@@ -9,6 +9,7 @@ mod config_commands;
 mod error;
 mod persistence;
 mod schema;
+mod team_commands;
 mod time;
 
 pub(crate) const HTTP_TIMEOUT_SECS: u64 = 40;
@@ -58,8 +59,25 @@ enum Commands {
     List,
     /// Run diagnostic checks on config, credentials, and API connectivity
     Check,
+    /// Team-level insights and reports
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
+    },
     #[command(external_subcommand)]
     Dynamic(Vec<String>),
+}
+
+#[derive(Subcommand)]
+enum TeamAction {
+    /// Show what % of tracked time each team member spent on AI tools (last N days)
+    AiUsage {
+        /// Team name (partial match supported)
+        team: String,
+        /// Number of days to look back (1–30, default 7)
+        #[arg(long, default_value = "7")]
+        days: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -101,6 +119,16 @@ fn run(cli: &Cli) -> Result<(), error::CliError> {
         Commands::Check => {
             check::run();
             Ok(())
+        }
+        Commands::Team { action } => {
+            let cfg = config::Config::load()?;
+            let org_id = cfg.resolve_organization(cli.organization)?;
+            let mut client = HubstaffClient::new(cfg)?;
+            match action {
+                TeamAction::AiUsage { team, days } => {
+                    team_commands::ai_usage(&mut client, org_id, team, *days)
+                }
+            }
         }
         Commands::Dynamic(args) => {
             let cfg = config::Config::load()?;
