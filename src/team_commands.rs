@@ -1,7 +1,7 @@
 use crate::client::HubstaffClient;
 use crate::error::CliError;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Known AI tool name patterns (case-insensitive substring match against app/URL name).
 const AI_TOOL_PATTERNS: &[&str] = &[
@@ -130,106 +130,64 @@ fn fetch_all(
 pub fn ai_usage(
     client: &mut HubstaffClient,
     org_id: u64,
-    team_name: &str,
+    team_name: Option<&str>,
     days: u32,
+    flat: bool,
 ) -> Result<(), CliError> {
     if days == 0 {
         return Err(CliError::Config("--days must be at least 1".to_string()));
     }
-    // ── 1. Find team ────────────────────────────────────────────────────────
-    let teams_data = fetch_all(
-        client,
-        &format!("/organizations/{org_id}/teams"),
-        &[],
-    )?;
     let empty: Vec<Value> = Vec::new();
-    let teams = teams_data.get("teams").unwrap_or(&empty);
 
-    let lower_query = team_name.to_lowercase();
-    let team = teams
-        .iter()
-        .find(|t| {
-            t["name"]
-                .as_str()
-                .map_or(false, |n| n.to_lowercase() == lower_query)
-        })
-        .or_else(|| {
-            teams.iter().find(|t| {
-                t["name"]
-                    .as_str()
-                    .map_or(false, |n| n.to_lowercase().contains(&lower_query))
-            })
-        })
-        .ok_or_else(|| {
-            let available: Vec<_> = teams.iter().filter_map(|t| t["name"].as_str()).collect();
-            if available.is_empty() {
-                CliError::Config("no teams found in organization".to_string())
-            } else {
-                CliError::Config(format!(
-                    "team '{}' not found. Available teams: {}",
-                    team_name,
-                    available.join(", ")
-                ))
-            }
-        })?;
+    // ── 1. Find team(s) ─────────────────────────────────────────────────────
+    let teams_data = fetch_all(client, &format!("/organizations/{org_id}/teams"), &[])?;
+    let all_teams = teams_data.get("teams").unwrap_or(&empty);
 
-    let team_id = team["id"]
-        .as_u64()
-        .ok_or_else(|| CliError::Config("team response missing 'id' field".to_string()))?;
-    let team_display = team["name"].as_str().unwrap_or(team_name).to_string();
-
-    // ── 2. Get team members (with user names side-loaded) ───────────────────
-    let members_data = fetch_all(
-        client,
-        &format!("/teams/{team_id}/members"),
-        &[("include", "users")],
-    )?;
-
-    let team_members = members_data.get("team_members").unwrap_or(&empty);
-    if team_members.is_empty() {
-        println!("Team '{team_display}' has no members.");
-        return Ok(());
-    }
-
-    // Build user_id → name from side-loaded users array
-    let mut name_map: HashMap<u64, String> = HashMap::new();
-    if let Some(users) = members_data.get("users") {
-        for user in users {
-            if let (Some(id), Some(name)) = (user["id"].as_u64(), user["name"].as_str()) {
-                name_map.insert(id, name.to_string());
-            }
+    let selected_teams: Vec<&Value> = match team_name {
+        Some(name) => {
+            let lower = name.to_lowercase();
+            let team = all_teams
+                .iter()
+                .find(|t| t["name"].as_str().map_or(false, |n| n.to_lowercase() == lower))
+                .or_else(|| {
+                    all_teams.iter().find(|t| {
+                        t["name"].as_str().map_or(false, |n| n.to_lowercase().contains(&lower))
+                    })
+                })
+                .ok_or_else(|| {
+                    let available: Vec<_> =
+                        all_teams.iter().filter_map(|t| t["name"].as_str()).collect();
+                    if available.is_empty() {
+                        CliError::Config("no teams found in organization".to_string())
+                    } else {
+                        CliError::Config(format!(
+                            "team '{}' not found. Available teams: {}",
+                            name,
+                            available.join(", ")
+                        ))
+                    }
+                })?;
+            vec![team]
         }
-    }
+        None => {
+            if all_teams.is_empty() {
+                println!("No teams found in organization.");
+                return Ok(());
+            }
+            all_teams.iter().collect()
+        }
+    };
 
-    let member_ids: HashSet<u64> = team_members
-        .iter()
-        .filter_map(|m| m["user_id"].as_u64())
-        .collect();
-
-    // Ordered member list preserving team member ordering
-    let members: Vec<(u64, String)> = team_members
-        .iter()
-        .filter_map(|m| {
-            let uid = m["user_id"].as_u64()?;
-            let name = name_map
-                .get(&uid)
-                .cloned()
-                .unwrap_or_else(|| format!("User #{uid}"));
-            Some((uid, name))
-        })
-        .collect();
-
-    // ── 3. Fetch activity + tool usage data (chunked, max 14 days each) ─────
+    // ── 2. Fetch activity + tool usage data once (org-wide) ──────────────────
     let capped_days = days.min(30);
     let chunks = date_range_chunks(days);
     let date_from = chunks.first().map_or_else(String::new, |(s, _)| s.clone());
     let date_to = chunks.last().map_or_else(String::new, |(_, e)| e.clone());
 
-    let mut total_tracked: HashMap<u64, u64> = HashMap::new();
-    let mut ai_tracked: HashMap<u64, u64> = HashMap::new();
+    let mut org_total_tracked: HashMap<u64, u64> = HashMap::new();
+    let mut org_ai_tracked: HashMap<u64, u64> = HashMap::new();
 
     for (start, stop) in &chunks {
-        // Total time from activities/daily
         let act_data = fetch_all(
             client,
             &format!("/organizations/{org_id}/activities/daily"),
@@ -238,15 +196,11 @@ pub fn ai_usage(
         if let Some(activities) = act_data.get("daily_activities") {
             for a in activities {
                 let uid = a["user_id"].as_u64().unwrap_or(0);
-                if !member_ids.contains(&uid) {
-                    continue;
-                }
                 let t = a["tracked"].as_u64().unwrap_or(0);
-                *total_tracked.entry(uid).or_insert(0) += t;
+                *org_total_tracked.entry(uid).or_insert(0) += t;
             }
         }
 
-        // AI tool time from tool_usages/daily
         let tools_data = fetch_all(
             client,
             &format!("/organizations/{org_id}/tool_usages/daily"),
@@ -255,88 +209,205 @@ pub fn ai_usage(
         if let Some(usages) = tools_data.get("daily_tool_usages") {
             for usage in usages {
                 let uid = usage["user_id"].as_u64().unwrap_or(0);
-                if !member_ids.contains(&uid) {
-                    continue;
-                }
                 let tool_name = usage["name"].as_str().unwrap_or("");
                 if is_ai_tool(tool_name) {
                     let t = usage["tracked"].as_u64().unwrap_or(0);
-                    *ai_tracked.entry(uid).or_insert(0) += t;
+                    *org_ai_tracked.entry(uid).or_insert(0) += t;
                 }
             }
         }
     }
 
-    // ── 4. Print table ───────────────────────────────────────────────────────
     let days_note = if capped_days < days {
         format!(" (showing last {capped_days}d)")
     } else {
         String::new()
     };
 
-    println!("Team: {team_display}  ({date_from} → {date_to}, {capped_days}d{days_note})");
+    // ── 3. Collect members from each selected team ───────────────────────────
+    // In flat mode we deduplicate across teams; otherwise we preserve per-team order.
+    let mut all_members: Vec<(u64, String)> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
-    let name_col_w = members
-        .iter()
-        .map(|(_, n)| n.len())
-        .max()
-        .unwrap_or(6)
-        .max("Member".len());
+    let mut per_team: Vec<(String, Vec<(u64, String)>)> = Vec::new();
 
-    let sep_len = name_col_w + 2 + 10 + 2 + 10 + 2 + 7;
-    let sep: String = "─".repeat(sep_len);
+    for team in &selected_teams {
+        let team_id = team["id"]
+            .as_u64()
+            .ok_or_else(|| CliError::Config("team response missing 'id' field".to_string()))?;
+        let team_display = team["name"].as_str().unwrap_or("Unknown").to_string();
 
-    println!("{sep}");
-    println!(
-        "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
-        "Member", "Total", "AI Tools", "AI %",
-        name_col_w = name_col_w,
-    );
-    println!("{sep}");
+        let members_data = fetch_all(
+            client,
+            &format!("/teams/{team_id}/members"),
+            &[("include", "users")],
+        )?;
 
-    let mut team_total: u64 = 0;
-    let mut team_ai: u64 = 0;
+        let team_members = members_data.get("team_members").unwrap_or(&empty);
+        if team_members.is_empty() {
+            if !flat {
+                println!("Team '{team_display}' has no members.");
+            }
+            continue;
+        }
 
-    for (uid, name) in &members {
-        let total = *total_tracked.get(uid).unwrap_or(&0);
-        let ai = *ai_tracked.get(uid).unwrap_or(&0);
-        team_total += total;
-        team_ai += ai;
+        let mut name_map: HashMap<u64, String> = HashMap::new();
+        if let Some(users) = members_data.get("users") {
+            for user in users {
+                if let (Some(id), Some(name)) = (user["id"].as_u64(), user["name"].as_str()) {
+                    name_map.insert(id, name.to_string());
+                }
+            }
+        }
+
+        let members: Vec<(u64, String)> = team_members
+            .iter()
+            .filter_map(|m| {
+                let uid = m["user_id"].as_u64()?;
+                let name = name_map.get(&uid).cloned().unwrap_or_else(|| format!("User #{uid}"));
+                Some((uid, name))
+            })
+            .collect();
+
+        if flat {
+            for (uid, name) in &members {
+                if seen_ids.insert(*uid) {
+                    all_members.push((*uid, name.clone()));
+                }
+            }
+        } else {
+            per_team.push((team_display, members));
+        }
+    }
+
+    // ── 4a. Flat view: single table sorted by AI hours desc ──────────────────
+    if flat {
+        all_members.sort_by(|(a_uid, _), (b_uid, _)| {
+            let a_total = org_total_tracked.get(a_uid).copied().unwrap_or(0);
+            let b_total = org_total_tracked.get(b_uid).copied().unwrap_or(0);
+            let a_ai = org_ai_tracked.get(a_uid).copied().unwrap_or(0);
+            let b_ai = org_ai_tracked.get(b_uid).copied().unwrap_or(0);
+            // Sort by AI % descending; members with no tracked time sort last
+            let a_pct = if a_total > 0 { a_ai as f64 / a_total as f64 } else { -1.0 };
+            let b_pct = if b_total > 0 { b_ai as f64 / b_total as f64 } else { -1.0 };
+            b_pct.partial_cmp(&a_pct).unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        println!("AI Tools Usage  ({date_from} → {date_to}, {capped_days}d{days_note})");
+
+        let name_col_w = all_members
+            .iter()
+            .map(|(_, n)| n.len())
+            .max()
+            .unwrap_or(6)
+            .max("Member".len());
+
+        let sep_len = name_col_w + 2 + 10 + 2 + 10 + 2 + 7;
+        let sep: String = "─".repeat(sep_len);
+
+        println!("{sep}");
+        println!(
+            "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
+            "Member", "Total", "AI Tools", "AI %",
+            name_col_w = name_col_w,
+        );
+        println!("{sep}");
+
+        for (uid, name) in &all_members {
+            let total = org_total_tracked.get(uid).copied().unwrap_or(0);
+            let ai = org_ai_tracked.get(uid).copied().unwrap_or(0);
+
+            #[allow(clippy::cast_precision_loss)]
+            let pct = if total > 0 {
+                format!("{:.1}%", ai as f64 / total as f64 * 100.0)
+            } else {
+                "-".to_string()
+            };
+
+            println!(
+                "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
+                name,
+                format_hm(total),
+                format_hm(ai),
+                pct,
+                name_col_w = name_col_w,
+            );
+        }
+
+        println!("{sep}");
+        return Ok(());
+    }
+
+    // ── 4b. Per-team view ────────────────────────────────────────────────────
+    for (i, (team_display, members)) in per_team.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+
+        println!("Team: {team_display}  ({date_from} → {date_to}, {capped_days}d{days_note})");
+
+        let name_col_w = members
+            .iter()
+            .map(|(_, n)| n.len())
+            .max()
+            .unwrap_or(6)
+            .max("Member".len());
+
+        let sep_len = name_col_w + 2 + 10 + 2 + 10 + 2 + 7;
+        let sep: String = "─".repeat(sep_len);
+
+        println!("{sep}");
+        println!(
+            "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
+            "Member", "Total", "AI Tools", "AI %",
+            name_col_w = name_col_w,
+        );
+        println!("{sep}");
+
+        let mut team_total: u64 = 0;
+        let mut team_ai: u64 = 0;
+
+        for (uid, name) in members {
+            let total = org_total_tracked.get(uid).copied().unwrap_or(0);
+            let ai = org_ai_tracked.get(uid).copied().unwrap_or(0);
+            team_total += total;
+            team_ai += ai;
+
+            #[allow(clippy::cast_precision_loss)]
+            let pct = if total > 0 {
+                format!("{:.1}%", ai as f64 / total as f64 * 100.0)
+            } else {
+                "-".to_string()
+            };
+
+            println!(
+                "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
+                name,
+                format_hm(total),
+                format_hm(ai),
+                pct,
+                name_col_w = name_col_w,
+            );
+        }
+
+        println!("{sep}");
 
         #[allow(clippy::cast_precision_loss)]
-        let pct = if total > 0 {
-            format!("{:.1}%", ai as f64 / total as f64 * 100.0)
+        let team_pct = if team_total > 0 {
+            format!("{:.1}%", team_ai as f64 / team_total as f64 * 100.0)
         } else {
             "-".to_string()
         };
 
         println!(
             "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
-            name,
-            format_hm(total),
-            format_hm(ai),
-            pct,
+            "Team total",
+            format_hm(team_total),
+            format_hm(team_ai),
+            team_pct,
             name_col_w = name_col_w,
         );
     }
-
-    println!("{sep}");
-
-    #[allow(clippy::cast_precision_loss)]
-    let team_pct = if team_total > 0 {
-        format!("{:.1}%", team_ai as f64 / team_total as f64 * 100.0)
-    } else {
-        "-".to_string()
-    };
-
-    println!(
-        "{:<name_col_w$}  {:>10}  {:>10}  {:>7}",
-        "Team total",
-        format_hm(team_total),
-        format_hm(team_ai),
-        team_pct,
-        name_col_w = name_col_w,
-    );
 
     Ok(())
 }

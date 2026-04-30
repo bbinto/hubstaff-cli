@@ -72,11 +72,14 @@ enum Commands {
 enum TeamAction {
     /// Show what % of tracked time each team member spent on AI tools (last N days)
     AiUsage {
-        /// Team name (partial match supported)
-        team: String,
+        /// Team name (partial match supported); omit to show all teams
+        team: Option<String>,
         /// Number of days to look back (1–30, default 7)
         #[arg(long, default_value = "7")]
         days: u32,
+        /// Show all members in one table sorted by AI hours instead of per-team tables
+        #[arg(long)]
+        flat: bool,
     },
 }
 
@@ -125,8 +128,8 @@ fn run(cli: &Cli) -> Result<(), error::CliError> {
             let org_id = cfg.resolve_organization(cli.organization)?;
             let mut client = HubstaffClient::new(cfg)?;
             match action {
-                TeamAction::AiUsage { team, days } => {
-                    team_commands::ai_usage(&mut client, org_id, team, *days)
+                TeamAction::AiUsage { team, days, flat } => {
+                    team_commands::ai_usage(&mut client, org_id, team.as_deref(), *days, *flat)
                 }
             }
         }
